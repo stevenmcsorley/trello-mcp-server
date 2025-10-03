@@ -1,0 +1,25 @@
+┌───────────────┐
+│   User / AI   │
+│  (Prompts)    │
+└───────┬───────┘
+        │
+        │ 1. Request to create/update Trello card
+        ▼
+┌───────────────┐
+│   MCP Server  │
+│  (Backend)    │
+│               │
+│ - Receives AI │
+│   request     │
+│ - Resolves    │
+│   action      │
+│ - Uses stored │
+│   API key     │
+└───────┬───────┘
+        │
+        │ 2. API call with secure key (never exposed to AI)
+        ▼
+┌───────────────┐
+│   Trello API  │
+│ (External)    │
+└───────────────┘

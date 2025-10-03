@@ -1,0 +1,312 @@
+#!/usr/bin/env node
+
+declare const process: any;
+
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { JiraApiService } from './services/jiraApi.js';
+import { registerProjectTools } from './tools/projectTools.js';
+import { registerIssueTools } from './tools/issueTools.js';
+import { registerSprintTools } from './tools/sprintTools.js';
+import { registerUserTools, registerTimeTrackingTools, registerCommentTools, registerSubtaskTools } from './tools/utilityTools.js';
+import { registerResources } from './resources/jiraResources.js';
+
+const DEFAULT_BASE_URL = 'http://localhost:4000';
+const DEFAULT_USER_ID = 1;
+
+function getConfig() {
+  const baseUrl = process.env.JIRA_CLONE_BASE_URL || DEFAULT_BASE_URL;
+  const apiToken = process.env.JIRA_CLONE_API_TOKEN;
+  const userId = process.env.JIRA_CLONE_USER_ID ? parseInt(process.env.JIRA_CLONE_USER_ID) : DEFAULT_USER_ID;
+
+  return {
+    baseUrl,
+    apiToken,
+    userId
+  };
+}
+
+async function main() {
+  const config = getConfig();
+  
+  // Initialize Jira API service
+  const jiraApi = new JiraApiService(config);
+
+  // Test connection
+  try {
+    const isHealthy = await jiraApi.healthCheck();
+    if (!isHealthy) {
+      console.error(`Failed to connect to Jira clone at ${config.baseUrl}`);
+      console.error('Please ensure the Jira clone server is running and accessible.');
+      process.exit(1);
+    }
+    console.error(`Connected to Jira clone at ${config.baseUrl}`);
+  } catch (error) {
+    console.error(`Error connecting to Jira clone: ${error instanceof Error ? error.message : String(error)}`);
+    console.error('Please check your configuration and ensure the server is running.');
+    process.exit(1);
+  }
+
+  // Create MCP server
+  const server = new McpServer({
+    name: 'jira-clone-mcp-server',
+    version: '1.0.0'
+  });
+
+  // Register all tools
+  registerProjectTools(server, jiraApi);
+  registerIssueTools(server, jiraApi);
+  registerSprintTools(server, jiraApi);
+  registerUserTools(server, jiraApi);
+  registerTimeTrackingTools(server, jiraApi);
+  registerCommentTools(server, jiraApi);
+  registerSubtaskTools(server, jiraApi);
+
+  // Register all resources
+  registerResources(server, jiraApi);
+
+  // Configuration management tools
+  server.registerTool(
+    'get-config',
+    {
+      title: 'Get Configuration',
+      description: 'Get current MCP server configuration',
+      inputSchema: {}
+    },
+    async () => {
+      const currentConfig = jiraApi.getConfig();
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            baseUrl: currentConfig.baseUrl,
+            hasApiToken: !!currentConfig.apiToken,
+            userId: currentConfig.userId
+          }, null, 2)
+        }]
+      };
+    }
+  );
+
+  server.registerTool(
+    'update-config',
+    {
+      title: 'Update Configuration',
+      description: 'Update MCP server configuration',
+      inputSchema: {
+        baseUrl: z.string().optional(),
+        apiToken: z.string().optional(),
+        userId: z.number().optional()
+      }
+    },
+    async ({ baseUrl, apiToken, userId }) => {
+      try {
+        const updates: any = {};
+        if (baseUrl) updates.baseUrl = baseUrl;
+        if (apiToken) updates.apiToken = apiToken;
+        if (userId) updates.userId = userId;
+
+        jiraApi.updateConfig(updates);
+
+        // Test new configuration
+        const isHealthy = await jiraApi.healthCheck();
+        if (!isHealthy) {
+          throw new Error('Failed to connect with new configuration');
+        }
+
+        return {
+          content: [{
+            type: 'text',
+            text: `Configuration updated successfully!\n\n${JSON.stringify({
+              baseUrl: jiraApi.getConfig().baseUrl,
+              hasApiToken: !!jiraApi.getConfig().apiToken,
+              userId: jiraApi.getConfig().userId
+            }, null, 2)}`
+          }]
+        };
+      } catch (error) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Error updating configuration: ${error instanceof Error ? error.message : String(error)}`
+          }],
+          isError: true
+        };
+      }
+    }
+  );
+
+  // Health check tool
+  server.registerTool(
+    'health-check',
+    {
+      title: 'Health Check',
+      description: 'Check connection to Jira clone server',
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        const isHealthy = await jiraApi.healthCheck();
+        return {
+          content: [{
+            type: 'text',
+            text: `Health check: ${isHealthy ? '✅ Connected' : '❌ Failed'}\nBase URL: ${jiraApi.getConfig().baseUrl}`
+          }]
+        };
+      } catch (error) {
+        return {
+          content: [{
+            type: 'text',
+            text: `Health check failed: ${error instanceof Error ? error.message : String(error)}`
+          }],
+          isError: true
+        };
+      }
+    }
+  );
+
+  // Help/documentation tool
+  server.registerTool(
+    'help',
+    {
+      title: 'Help',
+      description: 'Get help and documentation for the Jira Clone MCP Server',
+      inputSchema: {}
+    },
+    async () => {
+      const help = `
+# Jira Clone MCP Server
+
+A comprehensive MCP server for integrating with your Jira clone instance, designed for use with Claude, Copilot, OpenAI, and other AI development tools.
+
+## Configuration
+
+Set these environment variables:
+- JIRA_CLONE_BASE_URL: Base URL of your Jira clone (default: http://localhost:4000)
+- JIRA_CLONE_API_TOKEN: API token for authentication (optional)
+- JIRA_CLONE_USER_ID: Your user ID (default: 1)
+
+## Available Tools
+
+### Project Management
+- list-projects: Get all projects
+- get-project: Get specific project details
+- create-project: Create a new project
+- update-project: Update project information
+- delete-project: Delete a project
+
+### Issue Management
+- list-issues: List issues (optionally filtered by project)
+- get-issue: Get detailed issue information
+- create-issue: Create new issues (tasks, stories, bugs, epics)
+- update-issue: Update existing issues
+- delete-issue: Delete issues
+- move-issue: Move issues between statuses
+- get-kanban-board: Get kanban board view
+
+### Sprint Management
+- list-sprints: List project sprints
+- get-sprint: Get detailed sprint information
+- create-sprint: Create new sprints
+- start-sprint: Start a sprint with duration templates
+- complete-sprint: Complete/close a sprint
+- add-issue-to-sprint: Add issues to sprints
+- remove-issue-from-sprint: Remove issues from sprints
+- get-backlog: Get backlog issues
+- plan-sprint: Helper to create and populate sprints
+- delete-sprint: Delete sprints
+
+### User Management
+- list-users: List all users
+- get-user: Get specific user information
+- create-user: Create new user accounts
+
+### Time Tracking
+- log-time: Log time worked on issues
+- get-time-logs: Get time logs for issues
+- get-time-summary: Get time tracking summaries
+- parse-time: Parse time input strings
+
+### Comments
+- add-comment: Add comments to issues
+- get-comments: Get issue comments
+- update-comment: Update comments
+- delete-comment: Delete comments
+
+### Subtasks
+- create-subtask: Create subtasks
+- get-subtasks: Get issue subtasks
+- get-subtask-progress: Get subtask completion progress
+- update-subtask-status: Update subtask status
+- delete-subtask: Delete subtasks
+
+### Utility
+- get-config: Get current configuration
+- update-config: Update server configuration
+- health-check: Check server connectivity
+- help: Show this help information
+
+## Available Resources
+
+All resources return JSON data and support dynamic URIs:
+
+- jira://projects - All projects
+- jira://projects/{projectId} - Specific project
+- jira://projects/{projectId}/issues - Project issues
+- jira://projects/{projectId}/kanban - Kanban board view
+- jira://projects/{projectId}/sprints - Project sprints
+- jira://projects/{projectId}/backlog - Project backlog
+- jira://issues/{issueId} - Specific issue
+- jira://issues/{issueId}/comments - Issue comments
+- jira://issues/{issueId}/time-tracking - Time tracking data
+- jira://issues/{issueId}/subtasks - Issue subtasks
+- jira://sprints/{sprintId} - Specific sprint
+- jira://users - All users
+
+## Example Usage
+
+1. Create a project: create-project with name="My Project", key="MP", description="...", leadId=1
+2. Create issues: create-issue with title, type, projectId, etc.
+3. Plan a sprint: plan-sprint to create and populate a sprint
+4. Start sprint: start-sprint with duration template
+5. Track progress: get-kanban-board, get-sprint, log-time
+6. Complete sprint: complete-sprint
+
+This MCP server enables seamless project management through AI assistants!
+      `;
+
+      return {
+        content: [{
+          type: 'text',
+          text: help.trim()
+        }]
+      };
+    }
+  );
+
+  // Start the server
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  
+  console.error('Jira Clone MCP Server is running...');
+  console.error(`Connected to: ${config.baseUrl}`);
+  console.error('Use "help" tool for documentation');
+}
+
+// Handle graceful shutdown
+process.on('SIGINT', () => {
+  console.error('Shutting down Jira Clone MCP Server...');
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  console.error('Shutting down Jira Clone MCP Server...');
+  process.exit(0);
+});
+
+// Start the server
+main().catch((error) => {
+  console.error('Server error:', error);
+  process.exit(1);
+});

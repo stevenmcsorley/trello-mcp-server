@@ -1,0 +1,188 @@
+# Product Requirement Document — MCP Server for Trello
+
+## Overview
+
+Build an MCP (Model Context Protocol) server that exposes Trello as a first-class backend so LLM-based clients (e.g., Claude CLI, Cursor) can **read**, **create**, **mutate**, and **monitor** Trello boards, lists, and cards via MCP Resources, Tools and Prompts. The server will act as a secure bridge between LLM clients and the Trello API, supporting OAuth-based multi-user access, webhooks for event-driven updates, and a Streamable HTTP transport for Cursor / other web clients and stdio for CLI usage (Claude CLI).
+
+## Goals
+
+* Let LLMs safely inspect and act on Trello boards (kanban operations) through standardized MCP primitives.
+* Support both single-user/local testing (API key+token envs) and multi-user production via OAuth1/OAuth2 proxy.
+* Provide resources (read-only data), tools (mutations with side effects), prompts (reusable LLM templates), and elicitation for interactive flows.
+* Be usable from Claude CLI (stdio transport) and Cursor (Streamable HTTP transport).
+* Support webhooks to push board updates to connected clients and to keep MCP clients in sync.
+
+## Primary Users
+
+* AI agent developers building autonomous/assistant workflows that manage Trello work (e.g., job-apply agents, release managers).
+* Data scientists / prompt engineers using Claude CLI and Cursor to orchestrate Trello tasks.
+* SRE/DevOps who want a secure, auditable bridge for LLM-driven automation.
+
+## Success Metrics
+
+* LLM clients can perform core kanban flows reliably: create card, move card, list board, and get progress report (>=99% success in tests).
+* Auth flow working end-to-end for multi-user OAuth and local token-based usage.
+* Response latencies: <500ms for cached reads, <2s for standard Trello requests (subject to Trello API).
+* Webhook-to-client delivery within 5s for 95% of events.
+
+## Core Use Cases (User Stories)
+
+1. As an LLM assistant, list all boards accessible to an authorized user.
+2. As an LLM assistant, read a board’s lists and cards (resource reads).
+3. As an LLM assistant, create a card on Backlog with title, description, labels, and due date (tool).
+4. As an LLM assistant, move cards between lists (tool with side effects).
+5. As an LLM assistant, generate a progress report (tool + resource aggregation).
+6. As a developer, register the MCP server with Claude CLI and Cursor and call tools / read resources.
+7. As security admin, revoke a user’s token and ensure the server gracefully denies calls.
+8. As operator, run the server statelessly in a k8s deployment using Streamable HTTP transport.
+
+## Functional Requirements
+
+### MCP Surface
+
+* **Resources**
+
+  * `trello://boards/{boardId}` — Board metadata + list of lists (paginated if needed).
+  * `trello://boards/{boardId}/lists/{listId}` — List metadata + card links.
+  * `trello://cards/{cardId}` — Card details (title, description, labels, due, members, url, attachments, idList).
+  * `trello://members/{memberId}` — Member metadata (name, username, email if scope allowed).
+  * Resource templates must support `list` and `complete` where applicable (e.g., list of boards, suggestions for list names).
+
+* **Tools**
+
+  * `create-card` — params: `boardId`, `listId` (optional), `name`, `desc`, `labels[]`, `due`, `members[]`. Returns resource_link for created card.
+  * `move-card` — params: `cardId`, `toListId` or `toListName`. Returns updated card resource link.
+  * `update-card` — params: `cardId`, patch fields.
+  * `delete-card` — params: `cardId`.
+  * `list-boards` — convenience tool to list boards for a user (could be resource-only too).
+  * `progress-report` — no/board param, returns counts per list and percent complete (text + structured JSON).
+
+* **Prompts**
+
+  * `create-task-prompt` — template for eliciting the details of a task (name, desc, priority, estimate) and calling `create-card`.
+  * `triage-prompt` — for analyzing backlog and suggesting next actions (move/create/update).
+  * Prompts must include sensible arg schemas (zod/completable) so clients can ask for completions/auto-fill.
+
+### Authentication & Authorization
+
+* Support two modes:
+
+  1. **Local/test** via API key + user token environment variables (for server operator testing).
+  2. **Production multi-user** via OAuth: server offers an OAuth proxy/router (or direct OAuth 1 flow) to obtain per-user Trello tokens. Use `mcpAuthRouter` pattern from the SDK for registration & token management.
+* Token storage: encrypted at rest (e.g., KMS-secret or env var) and associated to user sessions. Support token revocation (via Trello and server).
+* Scopes: read, write, account. Tools that mutate require `write` scope; `account` needed for emails.
+
+### Transport & Sessions
+
+* **Claude CLI (stdio)**: Provide an Stdio transport example so Claude CLI users can run server locally (`node server.js`) and connect.
+* **Cursor / Web clients**: Streamable HTTP transport with session management and CORS configuration. Provide both stateful and stateless mode examples; production recommended with sessions.
+* Expose a `/mcp` Streamable HTTP endpoint; handle SSE fallback if needed.
+
+### Webhooks & Sync
+
+* Webhook endpoint to accept Trello webhooks; on receiving webhook, server emits MCP notifications: `notifications/resources/list_changed` or fine-grained `card_changed`.
+* Maintain lightweight local cache (optional) to speed reads and handle webhook-driven cache invalidation.
+
+### Error Handling & Rate Limiting
+
+* Implement exponential backoff & retry for Trello API errors and honor Trello rate limits. Provide error responses per MCP spec (isError, content).
+* Tools must return human-readable error messages and an `isError` flag when mutations fail.
+
+## Non-Functional Requirements
+
+* **Security**: Secrets never exposed to clients; API secret stored only in server env. Enforce TLS for Streamable HTTP. CSP and CORS for browser clients.
+* **Observability**: Metrics (requests, latencies, errors), logs with request IDs, and audit trail of actions (who/when/what card changed).
+* **Scalability**: Stateless mode supports horizontal scaling; session mode requires sticky/session store (Redis) if desired.
+* **Testability**: Provide integration tests (mock Trello API via nock or local fixture) and end-to-end test harness for Claude CLI and Cursor.
+* **Performance**: Cache board metadata for short TTL (30s) to reduce Trello hits.
+
+## APIs & Data Models (examples)
+
+* **Resource: Card**
+
+  ```
+  {
+    id: string,
+    name: string,
+    desc: string,
+    idList: string,
+    labels: [{id,name,color}],
+    due: string|null,
+    url: string,
+    members: [{id,username,fullName}],
+  }
+  ```
+* **Tool: create-card input schema (zod-like)**
+  `{ boardId: z.string(), listId?: z.string(), name: z.string(), desc?: z.string(), labels?: z.array(z.string()), due?: z.string(), members?: z.array(z.string()) }`
+
+## Sample Flows
+
+1. **Create a card via Claude CLI (stdio)**
+
+   * User invokes prompt `create-task-prompt` in Claude CLI connected to MCP server.
+   * The prompt elicits `name`, `desc`, `priority`.
+   * Server calls `create-card` tool with supplied args.
+   * Server returns a resource_link to `trello://cards/{cardId}` and textual confirmation.
+
+2. **Cursor (web) live update**
+
+   * Client initializes Streamable HTTP session and lists resources (`trello://boards/...`).
+   * User requests `progress-report`. Server aggregates cards and returns JSON + text.
+   * Trello webhook notifies server of an external card move. Server pushes `notifications/resources/list_changed` to Cursor client; UI updates.
+
+## Deployment & Operations
+
+* Container image with Node.js 18+ and the MCP TypeScript SDK.
+* Config via env: `TRELLO_CLIENT_KEY`, `TRELLO_CLIENT_SECRET`, `OAUTH_CALLBACK_URL`, `SESSION_STORE_URL` (optional), `SECRET_ENCRYPTION_KEY`.
+* Optionally deploy with k8s: a deployment + service + ingress (TLS). Use Redis for session store in stateful mode.
+* Monitoring via Prometheus metrics and logs to papertrail/ELK.
+
+## Testing Strategy
+
+* Unit tests: tool handlers, resource resolvers, input validation.
+* Integration tests: mock Trello API (nock) to simulate success, rate limits, and failures.
+* E2E: run server locally and connect via Stdio transport (automated script) to exercise Flow 1. Run Streamable HTTP tests with a headless client for Cursor.
+* Security tests: ensure tokens cannot be read via endpoints and revocation flows work.
+
+## Acceptance Criteria
+
+* `create-card`, `move-card`, `list-boards`, and `progress-report` implemented, tested, and documented.
+* OAuth flow documented and tested (manual or automated) for multi-user scenarios.
+* Demo scripts for: (a) CLI (Claude) usage, (b) Cursor Streamable HTTP usage.
+* Webhook endpoint handles Trello events and notifies clients; demo shows live update.
+* Documentation: README with quickstart, examples for stdio and Streamable HTTP, sample MCP client calls.
+* Security checklist passed: secrets management, TLS enforced for public endpoints.
+
+## Deliverables & Timeline (suggested sprints)
+
+* Sprint 0 (1 week): Design, repo scaffolding, basic McpServer skeleton, env-driven auth for local tokens.
+* Sprint 1 (2 weeks): Implement resources (boards, lists, cards) + `list-boards` tool + unit tests.
+* Sprint 2 (2 weeks): Implement mutation tools (`create-card`, `move-card`, `update-card`) + retry/rate-limit handling.
+* Sprint 3 (1 week): Implement prompts, progress-report tool, and example prompt templates.
+* Sprint 4 (1 week): OAuth flow + token storage + revocation.
+* Sprint 5 (1 week): Streamable HTTP transport integration, webhook receiver & notification plumbing.
+* Sprint 6 (1 week): E2E tests, docs, and demos for Claude CLI and Cursor, finalize security audit.
+
+## Open Questions / Risks
+
+* Trello rate limits under heavy agent usage — consider queueing or per-user throttling.
+* Token management UX for multi-user deployments (self-hosted vs centrally hosted).
+* Webhook reliability—need retry/backoff and signature verification.
+* Exposure of user emails requires `account` scope — ensure explicit request and privacy notice.
+
+## Documentation & Examples
+
+* Quickstart for developers (local token usage + stdio example).
+* OAuth deployment guide for production.
+* Example client snippets: Claude CLI (stdio) and Cursor (Streamable HTTP).
+* Postman collection or curl snippets for main tools/resources.
+
+## Appendix: Quick CLI & Cursor examples (concept)
+
+* **Claude CLI (stdio)**: provide `server/stdio-example.js` that registers tools and connects using `StdioServerTransport`.
+* **Cursor (Streamable HTTP)**: provide an `express` wrapper implementing the session-managed Streamable HTTP transport (`/mcp`).
+
+---
+
+This PRD is actionable: next step is a technical spec (repo skeleton + exact registerTool/registerResource signatures) and a minimal PoC that implements read + create + move + webhook notify.
+:::</writing>

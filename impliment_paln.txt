@@ -1,0 +1,192 @@
+MCP Server Implementation Plan (TypeScript)
+1. Project Setup
+
+Goal: Initialize a TypeScript Node.js project with essential libraries for API, HTTP requests, logging, validation.
+
+mkdir mcp-server && cd mcp-server
+npm init -y
+npm install express axios dotenv joi winston
+npm install -D typescript ts-node @types/express @types/node @types/joi
+npx tsc --init
+
+
+Key Decisions:
+
+Express: lightweight HTTP API server
+
+Axios: HTTP client for external integrations (Trello, Jira, etc.)
+
+dotenv: manage API keys securely
+
+Joi: runtime schema validation for AI actions
+
+Winston: structured logging
+
+TypeScript: full type safety
+
+2. Folder Structure
+mcp-server/
+├─ src/
+│  ├─ types.ts
+│  ├─ server.ts
+│  ├─ resolver.ts
+│  ├─ logger.ts
+│  ├─ validators.ts
+│  └─ integrations/
+│     ├─ trello.ts
+│     └─ jira.ts
+├─ .env
+├─ package.json
+└─ tsconfig.json
+
+3. Environment Variables
+PORT=3000
+TRELLO_API_KEY=xxxx
+TRELLO_API_TOKEN=yyyy
+JIRA_API_TOKEN=zzzz
+
+
+Keys are never hardcoded in the code — MCP will read from .env.
+
+4. TypeScript Types
+// src/types.ts
+export interface AIAction {
+  type: string;
+  data: Record<string, any>;
+}
+
+export interface ActionResult {
+  success: boolean;
+  result?: any;
+  error?: string;
+}
+
+export interface AuditLogEntry {
+  timestamp: string;
+  action: AIAction;
+  result?: any;
+}
+
+5. Schema Validation (Joi)
+// src/validators.ts
+import Joi from 'joi';
+import { AIAction } from './types';
+
+export const createCardSchema = Joi.object({
+  type: Joi.string().valid('create_card').required(),
+  data: Joi.object({
+    name: Joi.string().required(),
+    desc: Joi.string().optional(),
+    listId: Joi.string().required()
+  }).required()
+});
+
+export function validateAction(action: AIAction) {
+  switch (action.type) {
+    case 'create_card':
+      return createCardSchema.validate(action);
+    default:
+      throw new Error(`Unsupported action type: ${action.type}`);
+  }
+}
+
+6. Resolver / Action Handler
+// src/resolver.ts
+import { AIAction } from './types';
+import { validateAction } from './validators';
+import { logAction } from './logger';
+import * as trello from './integrations/trello';
+
+export async function handleAction(action: AIAction) {
+  const { error } = validateAction(action);
+  if (error) throw new Error(error.message);
+
+  let result;
+
+  switch (action.type) {
+    case 'create_card':
+      result = await trello.createCard(action.data);
+      break;
+
+    default:
+      throw new Error(`Action type not implemented: ${action.type}`);
+  }
+
+  await logAction(action, result);
+  return result;
+}
+
+7. Integration Example (Trello)
+// src/integrations/trello.ts
+import axios from 'axios';
+import dotenv from 'dotenv';
+dotenv.config();
+
+interface CreateCardData {
+  name: string;
+  desc?: string;
+  listId: string;
+}
+
+export async function createCard({ name, desc, listId }: CreateCardData) {
+  const response = await axios.post(`https://api.trello.com/1/cards`, null, {
+    params: {
+      key: process.env.TRELLO_API_KEY,
+      token: process.env.TRELLO_API_TOKEN,
+      idList: listId,
+      name,
+      desc
+    }
+  });
+  return response.data;
+}
+
+
+Additional integrations (Jira, GitHub, Gitea, etc.) follow the same pattern in src/integrations/.
+
+8. Logging / Audit
+// src/logger.ts
+import fs from 'fs/promises';
+import { AIAction, AuditLogEntry } from './types';
+
+export async function logAction(action: AIAction, result: any) {
+  const entry: AuditLogEntry = {
+    timestamp: new Date().toISOString(),
+    action,
+    result
+  };
+  await fs.appendFile('audit.log', JSON.stringify(entry) + '\n');
+}
+
+9. API Server
+// src/server.ts
+import express from 'express';
+import bodyParser from 'body-parser';
+import { handleAction } from './resolver';
+import { AIAction, ActionResult } from './types';
+
+const app = express();
+app.use(bodyParser.json());
+
+app.post('/action', async (req, res) => {
+  const action: AIAction = req.body;
+  try {
+    const result = await handleAction(action);
+    const response: ActionResult = { success: true, result };
+    res.json(response);
+  } catch (err: any) {
+    const response: ActionResult = { success: false, error: err.message };
+    res.status(400).json(response);
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`MCP server running on port ${PORT}`));
+
+10. Security & Key Handling
+
+Keys stored in .env, never committed
+
+Schema validation ensures only allowed actions are executed
+
+Audit logs track all actions for traceability

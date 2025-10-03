@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "trello": {
+      "command": "node",
+      "args": ["/absolute/path/to/trello_mcp/dist/index.js"],
+      "env": {
+        "TRELLO_API_KEY": "your-api-key-here",
+        "TRELLO_API_TOKEN": "your-api-token-here"
+      }
+    }
+  }
+}
